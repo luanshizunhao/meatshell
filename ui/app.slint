@@ -38,6 +38,13 @@ import { RdpView, RdpTabState } from "rdp_view.slint";
 import { InterfacePanel, OutputRuleItem, WslProfileInfo, AgentFolderRecordInfo, CustomAgentInfo, CustomShellInfo, BuiltinLauncherInfo, CredentialInfo, UpdateMirrorRow, ColorThemeItem, TermSchemeItem, SettingsHit } from "interface_panel.slint";
 // Re-export so `slint::include_modules!` generates the detached Rust window types.
 export { ProcWindow, SystemInfoWindow, EditorWindow }
+
+export struct GroupChoice {
+    id: string,
+    label: string,
+    group: string,
+    selected: bool,
+}
 import { ComboBox, SpinBox, LineEdit, Button, ScrollView, CheckBox, Palette } from "std-widgets.slint";
 
 export { SessionInfo, LaunchItem, SessionDraft, JumpHop, TabInfo, SftpEntry, SftpTreeNode, TunnelInfo, QuickCmd, PortFwd, WslProfileInfo, AgentFolderRecordInfo, CustomAgentInfo, CustomShellInfo, BuiltinLauncherInfo, CredentialInfo, UpdateMirrorRow, ThemePalette, ColorThemeItem, TermColors, TermSchemeItem, SettingsHit, SftpPathSuggestion, SftpPathSuggestions }
@@ -1120,7 +1127,22 @@ export component AppWindow inherits Window {
     in-out property <string> group-dialog-error;
     callback delete-group(string /* name */);
     callback move-group(string /* path */, int /* dir */);
-    callback submit-group(string /* orig */, string /* parent */, string /* name */) -> string;
+    callback group-candidates() -> [GroupChoice];
+    property <[GroupChoice]> group-choices;
+    callback submit-group(string, string, string, [GroupChoice]) -> string;
+    function open-group-dialog(orig: string, folder: string, name: string) {
+        root.group-dialog-orig = orig;
+        root.group-dialog-parent = folder;
+        root.group-dialog-name = name;
+        root.group-dialog-error = "";
+        root.group-choices = orig == "" ? root.group-candidates() : [];
+        root.group-dialog-open = true;
+    }
+    function save-group() {
+        root.group-dialog-error = root.submit-group(root.group-dialog-orig,
+            root.group-dialog-parent, root.group-dialog-name, root.group-choices);
+        if (root.group-dialog-error == "") { root.group-dialog-open = false; }
+    }
     callback toggle-theme();               // flip dark ↔ light
     // Session sync / broadcast input (#78 pt.4): mirror keystrokes to every
     // online session. Default off (it types into ALL sessions at once).
@@ -1319,11 +1341,9 @@ export component AppWindow inherits Window {
     callback refresh-agent-launchers();
     // Settings page to show when the panel opens (see InterfacePanel).
     in-out property <string> interface-start-page: "font";
-    // Bumped by Rust whenever the sessions model is rebuilt wholesale
-    // (set_vec). A rebuild destroys the dragging row's pointer grab, so
-    // Welcome watches this to clear its shared drag state instead of
-    // leaving a card lifted forever.
-    in property <int> sessions-revision: 0;
+    pure callback session-drag-data(string) -> data-transfer;
+    pure callback session-drag-id(data-transfer) -> string;
+    callback place-session(string, string, bool);
     in-out property <string> host-search-query;
     callback host-search-changed(string);
     // Recent connections (see recents.rs): the card in the empty main area of
@@ -1547,8 +1567,7 @@ export component AppWindow inherits Window {
     // Quick Connect label colours (#561): "#rrggbb", or "" to clear.
     callback set-session-color(string /* session-id */, string /* color */);
     callback set-group-color(string /* group */, string /* color */);
-    callback reorder-session(string /* session-id */, int /* dir: -1 up, 1 down */) -> bool;
-    callback reorder-session-end();
+    callback reorder-session(string /* session-id */, int /* dir: -1 up, 1 down */);
     callback toggle-group(string /* group */);
     callback remove-session(string /* session-id */);
     callback session-dialog-submit(SessionDraft);
@@ -2307,7 +2326,9 @@ export component AppWindow inherits Window {
                     sessions: root.sessions;
                     import-hint: root.ssh-import-hint;
                     search-query <=> root.host-search-query;
-                    sessions-revision: root.sessions-revision;
+                    session-drag-data(id) => { return root.session-drag-data(id); }
+                    session-drag-id(data) => { return root.session-drag-id(data); }
+                    place-session(id, anchor, after) => { root.place-session(id, anchor, after); }
                     search-changed(query) => { root.host-search-changed(query); }
                     collapse => {
                         root.welcome-collapsed = true;
@@ -2333,6 +2354,7 @@ export component AppWindow inherits Window {
                         root.panel-dragging = false;
                     }
                     new-session => { root.new-session-clicked(); }
+                    new-session-in-group(g) => { root.new-session-clicked(); root.dialog-group = g; }
                     import-ssh-config => { root.import-ssh-config(); }
                     connect-session(id) => { root.connect-session(id); }
                     edit-session(id) => { root.edit-session(id); }
@@ -2340,31 +2362,11 @@ export component AppWindow inherits Window {
                     move-session(id, group) => { root.move-session(id, group); }
                     set-session-color(id, c) => { root.set-session-color(id, c); }
                     set-group-color(g, c) => { root.set-group-color(g, c); }
-                    reorder-session(id, dir) => { return root.reorder-session(id, dir); }
-                    reorder-end => { root.reorder-session-end(); }
+                    reorder-session(id, dir) => { root.reorder-session(id, dir); }
                     toggle-group(group) => { root.toggle-group(group); }
-                    new-group => {
-                        root.group-dialog-orig = "";
-                        root.group-dialog-parent = "";
-                        root.group-dialog-name = "";
-                        root.group-dialog-error = "";
-                        root.group-dialog-open = true;
-                    }
-                    new-subgroup(parent) => {
-                        root.group-dialog-orig = "";
-                        root.group-dialog-parent = parent;
-                        root.group-dialog-name = "";
-                        root.group-dialog-error = "";
-                        root.group-dialog-open = true;
-                    }
-                    // Rename edits the folder's own name; it stays where it is (#590).
-                    edit-group(path, own-name) => {
-                        root.group-dialog-orig = path;
-                        root.group-dialog-parent = "";
-                        root.group-dialog-name = own-name;
-                        root.group-dialog-error = "";
-                        root.group-dialog-open = true;
-                    }
+                    new-group => { root.open-group-dialog("", "", ""); }
+                    new-subgroup(parent) => { root.open-group-dialog("", parent, ""); }
+                    edit-group(path, own-name) => { root.open-group-dialog(path, "", own-name); }
                     move-group(g, dir) => { root.move-group(g, dir); }
                     delete-group(name) => { root.delete-group(name); }
                     remove-session(id) => { root.remove-session(id); }
@@ -2752,9 +2754,12 @@ export component AppWindow inherits Window {
                         refresh-recents => { root.refresh-recents(); }
                         import-hint: root.ssh-import-hint;
                         search-query <=> root.host-search-query;
-                        sessions-revision: root.sessions-revision;
+                        session-drag-data(id) => { return root.session-drag-data(id); }
+                        session-drag-id(data) => { return root.session-drag-id(data); }
+                        place-session(id, anchor, after) => { root.place-session(id, anchor, after); }
                         search-changed(query) => { root.host-search-changed(query); }
                         new-session => { root.new-session-clicked(); }
+                        new-session-in-group(g) => { root.new-session-clicked(); root.dialog-group = g; }
                         import-ssh-config => { root.import-ssh-config(); }
                         connect-session(id) => { root.connect-session(id); }
                         edit-session(id) => { root.edit-session(id); }
@@ -2762,31 +2767,11 @@ export component AppWindow inherits Window {
                         move-session(id, group) => { root.move-session(id, group); }
                         set-session-color(id, c) => { root.set-session-color(id, c); }
                         set-group-color(g, c) => { root.set-group-color(g, c); }
-                        reorder-session(id, dir) => { return root.reorder-session(id, dir); }
-                        reorder-end => { root.reorder-session-end(); }
+                        reorder-session(id, dir) => { root.reorder-session(id, dir); }
                         toggle-group(group) => { root.toggle-group(group); }
-                        new-group => {
-                            root.group-dialog-orig = "";
-                            root.group-dialog-parent = "";
-                            root.group-dialog-name = "";
-                            root.group-dialog-error = "";
-                            root.group-dialog-open = true;
-                        }
-                        new-subgroup(parent) => {
-                            root.group-dialog-orig = "";
-                            root.group-dialog-parent = parent;
-                            root.group-dialog-name = "";
-                            root.group-dialog-error = "";
-                            root.group-dialog-open = true;
-                        }
-                        // Rename edits the folder's own name; it stays where it is (#590).
-                        edit-group(path, own-name) => {
-                            root.group-dialog-orig = path;
-                            root.group-dialog-parent = "";
-                            root.group-dialog-name = own-name;
-                            root.group-dialog-error = "";
-                            root.group-dialog-open = true;
-                        }
+                        new-group => { root.open-group-dialog("", "", ""); }
+                        new-subgroup(parent) => { root.open-group-dialog("", parent, ""); }
+                        edit-group(path, own-name) => { root.open-group-dialog(path, "", own-name); }
                         move-group(g, dir) => { root.move-group(g, dir); }
                         delete-group(name) => { root.delete-group(name); }
                         remove-session(id) => { root.remove-session(id); }
@@ -3426,7 +3411,9 @@ export component AppWindow inherits Window {
                     sessions: root.sessions;
                     import-hint: root.ssh-import-hint;
                     search-query <=> root.host-search-query;
-                    sessions-revision: root.sessions-revision;
+                    session-drag-data(id) => { return root.session-drag-data(id); }
+                    session-drag-id(data) => { return root.session-drag-id(data); }
+                    place-session(id, anchor, after) => { root.place-session(id, anchor, after); }
                     search-changed(query) => { root.host-search-changed(query); }
                     collapse => {
                         root.welcome-collapsed = true;
@@ -3447,6 +3434,7 @@ export component AppWindow inherits Window {
                         root.panel-dragging = false;
                     }
                     new-session => { root.new-session-clicked(); }
+                    new-session-in-group(g) => { root.new-session-clicked(); root.dialog-group = g; }
                     import-ssh-config => { root.import-ssh-config(); }
                     connect-session(id) => { root.connect-session(id); }
                     edit-session(id) => { root.edit-session(id); }
@@ -3454,31 +3442,11 @@ export component AppWindow inherits Window {
                     move-session(id, group) => { root.move-session(id, group); }
                     set-session-color(id, c) => { root.set-session-color(id, c); }
                     set-group-color(g, c) => { root.set-group-color(g, c); }
-                    reorder-session(id, dir) => { return root.reorder-session(id, dir); }
-                    reorder-end => { root.reorder-session-end(); }
+                    reorder-session(id, dir) => { root.reorder-session(id, dir); }
                     toggle-group(group) => { root.toggle-group(group); }
-                    new-group => {
-                        root.group-dialog-orig = "";
-                        root.group-dialog-parent = "";
-                        root.group-dialog-name = "";
-                        root.group-dialog-error = "";
-                        root.group-dialog-open = true;
-                    }
-                    new-subgroup(parent) => {
-                        root.group-dialog-orig = "";
-                        root.group-dialog-parent = parent;
-                        root.group-dialog-name = "";
-                        root.group-dialog-error = "";
-                        root.group-dialog-open = true;
-                    }
-                    // Rename edits the folder's own name; it stays where it is (#590).
-                    edit-group(path, own-name) => {
-                        root.group-dialog-orig = path;
-                        root.group-dialog-parent = "";
-                        root.group-dialog-name = own-name;
-                        root.group-dialog-error = "";
-                        root.group-dialog-open = true;
-                    }
+                    new-group => { root.open-group-dialog("", "", ""); }
+                    new-subgroup(parent) => { root.open-group-dialog("", parent, ""); }
+                    edit-group(path, own-name) => { root.open-group-dialog(path, "", own-name); }
                     move-group(g, dir) => { root.move-group(g, dir); }
                     delete-group(name) => { root.delete-group(name); }
                     remove-session(id) => { root.remove-session(id); }
@@ -4387,8 +4355,9 @@ export component AppWindow inherits Window {
         Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            width: 340px;
-            height: root.group-dialog-parent != "" ? 232px : 208px;
+            width: min(parent.width - 24px, root.group-choices.length > 0 ? 436px : 340px);
+            height: min(parent.height - 24px, (root.group-dialog-parent != "" ? 244px : 220px)
+                + (root.group-choices.length > 0 ? 46px + min(6, root.group-choices.length) * 32px : 0px));
             background: Theme.popup-bg;
             border-radius: Theme.radius-md;
             border-width: 1px;
@@ -4427,27 +4396,59 @@ export component AppWindow inherits Window {
                     font-family: Theme.ui-font-family; // CJK-capable (#54)
                     placeholder-text: @tr("Group name");
                     edited => { root.group-dialog-error = ""; }
-                    // Enter confirms when non-empty.
-                    accepted => {
-                        if (root.group-dialog-name != "") {
-                            root.group-dialog-error = root.submit-group(
-                                root.group-dialog-orig,
-                                root.group-dialog-parent,
-                                root.group-dialog-name,
-                            );
-                            if (root.group-dialog-error == "") {
-                                root.group-dialog-open = false;
+                    accepted => { if (root.group-dialog-name != "") { root.save-group(); } }
+                }
+                if root.group-choices.length > 0 : VerticalLayout {
+                    spacing: 6px;
+                    vertical-stretch: 1;
+                    Text {
+                        text: root.lang-en ? "Move selected sessions into this group (optional)" : "将勾选的会话移入新分组（可选）";
+                        color: Theme.text-secondary;
+                        font-size: Theme.fs-sm;
+                    }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        content-width: self.visible-width;
+                        content-height: choices.preferred-height;
+                        choices := VerticalLayout {
+                            alignment: start;
+                            for choice[i] in root.group-choices : HorizontalLayout {
+                                height: 32px;
+                                spacing: 6px;
+                                CheckBox {
+                                    checked: choice.selected;
+                                    accessible-label: choice.label;
+                                    toggled => { root.group-choices[i].selected = self.checked; }
+                                }
+                                Text {
+                                    text: choice.label;
+                                    font-size: Theme.fs-sm;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 2;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: choice.group == "" ? (root.lang-en ? "Ungrouped" : "未分组") : choice.group;
+                                    color: Theme.text-muted;
+                                    font-size: Theme.fs-xs;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
                             }
                         }
                     }
                 }
                 Text {
                     text: root.group-dialog-error;
+                    overflow: elide;
                     color: Theme.danger;
                     font-size: Theme.fs-xs;
                     height: 18px;
                 }
-                Rectangle { vertical-stretch: 1; }
+                if root.group-choices.length == 0 : Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {
                     alignment: end;
                     spacing: 8px;
@@ -4459,16 +4460,7 @@ export component AppWindow inherits Window {
                         text: root.lang-en ? "OK" : "确定";
                         primary: true;
                         enabled: root.group-dialog-name != "";
-                        clicked => {
-                            root.group-dialog-error = root.submit-group(
-                                root.group-dialog-orig,
-                                root.group-dialog-parent,
-                                root.group-dialog-name,
-                            );
-                            if (root.group-dialog-error == "") {
-                                root.group-dialog-open = false;
-                            }
-                        }
+                        clicked => { root.save-group(); }
                     }
                 }
             }

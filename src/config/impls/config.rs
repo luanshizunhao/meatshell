@@ -940,7 +940,81 @@ impl ConfigStore {
         &self.cache.sessions
     }
 
-    /// Drag-to-reorder a saved session (`dir < 0` = up). The stored Vec order
+    /// Apply a single group edit as one disk write. A stale profile or an I/O
+    /// error must not leave a change in memory that a later save could publish.
+    pub fn save_group_change(&mut self, change: impl FnOnce(&mut Self) -> bool) -> Result<bool> {
+        let previous = self.cache.clone();
+        if !change(self) {
+            self.cache = previous;
+            return Ok(false);
+        }
+        if let Err(error) = self.save() {
+            self.cache = previous;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Drop on a folder to append, or on a card to insert relative to that
+    /// card. Resolve both IDs against the current store, never the filtered UI.
+    pub fn place_session(&mut self, id: &str, folder: &str, anchor: Option<(&str, bool)>) -> bool {
+        let Some(source) = self.cache.sessions.iter().position(|s| s.id == id) else {
+            return false;
+        };
+        let original = self.cache.sessions[source].group.clone();
+        let (target, slot) = if let Some((other, after)) = anchor {
+            let Some(index) = self.cache.sessions.iter().position(|s| s.id == other) else {
+                return false;
+            };
+            if source == index {
+                return false;
+            }
+            let target = self.cache.sessions[index].group.clone();
+            let slot = index + usize::from(after);
+            if original == target && (slot == source || slot == source + 1) {
+                return false;
+            }
+            (target, slot)
+        } else {
+            let target = if folder == "default" {
+                String::new()
+            } else if named_display_groups(self.groups(), self.sessions(), &[])
+                .iter().any(|name| name == folder)
+            {
+                folder.to_owned()
+            } else {
+                return false;
+            };
+            if original == target {
+                return false;
+            }
+            let slot = self.cache.sessions.iter().rposition(|s| s.group == target)
+                .map_or(self.cache.sessions.len(), |i| i + 1);
+            (target, slot)
+        };
+        let mut moved = self.cache.sessions.remove(source);
+        moved.group = target.clone();
+        self.cache.sessions.insert(slot - usize::from(source < slot), moved);
+        if original != target {
+            self.keep_empty_session_group(original);
+            let display = if target.is_empty() { "default" } else { &target };
+            for path in std::iter::once(display).chain(group_ancestors(display)) {
+                self.set_session_group_collapsed(path, false);
+            }
+        }
+        true
+    }
+
+    fn keep_empty_session_group(&mut self, group: String) {
+        if !group.is_empty() && !is_reserved_session_group(&group)
+            && !self.cache.sessions.iter().any(|s| s.group == group)
+            && !self.cache.groups.contains(&group)
+        {
+            self.cache.groups.push(group);
+        }
+    }
+
+    /// Move a saved session one step (`dir < 0` = up). The stored Vec order
     /// is the display order within a group (same convention as quick commands).
     /// Same-group hops swap neighbours; when there is no same-group neighbour
     /// the hop crosses the group boundary instead: the session moves into the
@@ -1050,17 +1124,7 @@ impl ConfigStore {
         };
         self.cache.sessions.insert(insert_at, moved);
 
-        // A named source group that just lost its last member would vanish
-        // from the list (changing the row count mid-drag, which drops the
-        // dragging row's pointer grab); keep it as an empty folder. Register
-        // it in `groups` directly rather than via add_group: the folder was
-        // visibly expanded during the drag, and add_group would collapse it.
-        if group != "default"
-            && !self.cache.sessions.iter().any(|s| s.group == source_group)
-            && !self.cache.groups.iter().any(|g| g == &source_group)
-        {
-            self.cache.groups.push(source_group);
-        }
+        self.keep_empty_session_group(source_group);
         true
     }
 
@@ -3447,6 +3511,55 @@ mod tests {
             .iter()
             .map(|s| (s.name.clone(), s.group.clone()))
             .collect()
+    }
+
+    #[test]
+    fn session_drop_reveals_nested_destination_and_keeps_empty_source() {
+        let mut store = reorder_store();
+        store.add_group("环境/测试".into());
+        store.set_session_group_collapsed("环境", true);
+        let id = id_of(&store, "a1");
+        assert!(store.place_session(&id, "环境/测试", None));
+        assert_eq!(store.get(&id).unwrap().group, "环境/测试");
+        assert!(store.groups().iter().any(|group| group == "alpha"));
+        assert!(!store.collapsed_session_groups().unwrap().iter().any(|g| g.starts_with("环境")));
+        let before = order_of(&store);
+        for invalid in ["环境/测试", "system", "missing", ""] {
+            assert!(!store.place_session(&id, invalid, None));
+        }
+        assert!(!store.place_session("missing", "alpha", None));
+        assert_eq!(order_of(&store), before);
+        assert!(store.place_session(&id, "default", None));
+        assert!(store.get(&id).unwrap().group.is_empty());
+    }
+
+    #[test]
+    fn session_drop_on_card_inserts_relative_to_destination() {
+        let mut store = reorder_store();
+        let a = id_of(&store, "a1");
+        let b = id_of(&store, "b2");
+        assert!(store.place_session(&a, "", Some((&b, false))));
+        assert_eq!(order_of(&store)[3], ("a1".into(), "beta".into()));
+        assert!(store.place_session(&a, "", Some((&b, true))));
+        assert_eq!(order_of(&store)[4], ("a1".into(), "beta".into()));
+        assert!(!store.place_session(&a, "", Some((&a, true))));
+        assert!(!store.place_session(&a, "", Some(("gone", true))));
+    }
+
+    #[test]
+    fn session_drop_saves_once_and_rolls_back_a_stale_write() {
+        let mut store = reorder_store();
+        let id = id_of(&store, "a1");
+        assert!(store.save_group_change(|s| s.place_session(&id, "beta", None)).unwrap());
+        let on_disk: ConfigFile = serde_json::from_str(&fs::read_to_string(&store.path).unwrap()).unwrap();
+        assert_eq!(on_disk.sessions.iter().find(|s| s.id == id).unwrap().group, "beta");
+        let before = order_of(&store);
+        fs::write(&store.path, "{}").unwrap();
+        assert!(store.save_group_change(|s| s.place_session(&id, "default", None)).is_err());
+        assert_eq!(order_of(&store), before);
+        assert_eq!(fs::read_to_string(&store.path).unwrap(), "{}");
+        let _ = fs::remove_file(&store.path);
+        let _ = fs::remove_file(store.path.with_extension("json.lock"));
     }
 
     #[test]

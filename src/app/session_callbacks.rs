@@ -60,14 +60,7 @@ pub(super) fn sync_sessions_for_window(
         return;
     };
     let query = window.get_host_search_query().to_string();
-    // Prefer in-place row updates: they keep the list's scroll position and
-    // any running drag alive and skip the reallocation. A full set_vec
-    // rebuild — which destroys the dragging row's pointer grab — happens
-    // only when the row count changed, and the revision bump tells Welcome
-    // to clear its stale drag state in exactly that case.
-    if !refresh_session_rows_in_place(store, model, &query) {
-        window.set_sessions_revision(window.get_sessions_revision() + 1);
-    }
+    refresh_session_rows_in_place(store, model, &query);
     // Renamed or deleted sessions update their recent entries too.
     super::recents::publish(&window, store);
 }
@@ -612,41 +605,64 @@ pub(super) fn wire_session_callbacks(
         });
     }
 
-    // Move a session to another group (#41).
-    {
+    // In-process payload only: external text/file drops are never session IDs.
+    struct DraggedSession(SharedString);
+    window.on_session_drag_data(|id| {
+        let mut data = slint::DataTransfer::default();
+        if !id.is_empty() {
+            data.set_user_data(Rc::new(DraggedSession(id)));
+        }
+        data
+    });
+    window.on_session_drag_id(|data| {
+        data.user_data()
+            .and_then(|value| value.downcast::<DraggedSession>().ok())
+            .map(|session| session.0.clone())
+            .unwrap_or_default()
+    });
+
+    // The registry refreshes every window, including this one, after a save.
+    let finish_move = {
         let weak = window.as_weak();
-        let store = store.clone();
-        let sessions_model = sessions_model.clone();
         let registry = registry.clone();
-        window.on_move_session(move |id: SharedString, group: SharedString| {
-            let mut moved = false;
-            {
-                let mut s = store.borrow_mut();
-                if let Some(orig) = s.get(&id.to_string()).cloned() {
-                    let mut target = orig;
-                    // "default" is the display label for ungrouped → store empty.
-                    target.group = if group.as_str().eq_ignore_ascii_case("default") {
-                        String::new()
-                    } else if is_reserved_session_group(group.as_str().trim()) {
-                        // `system` belongs exclusively to built-in local shells.
-                        return;
-                    } else {
-                        group.to_string()
-                    };
-                    s.upsert(target);
-                    if let Err(err) = s.save() {
-                        tracing::warn!("failed to save config: {err:#}");
-                    }
-                    moved = true;
+        move |result: Result<bool>| match result {
+            Ok(true) => registry.broadcast_config_changed(),
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!("failed to move session: {err:#}");
+                if let Some(w) = weak.upgrade() {
+                    w.set_ssh_import_hint(t("移动失败，配置未保存", "Move failed: settings not saved").into());
                 }
             }
-            sync_sessions_for_window(&weak, &store.borrow(), &sessions_model);
-            if moved {
-                registry.broadcast_config_changed();
-            }
-            if let Some(w) = weak.upgrade() {
-                let _ = w.get_sessions();
-            }
+        }
+    };
+    {
+        let store = store.clone();
+        let finish = finish_move.clone();
+        window.on_move_session(move |id, group| {
+            let result = store.borrow_mut().save_group_change(|s| {
+                s.place_session(id.as_str(), group.as_str(), None)
+            });
+            finish(result);
+        });
+    }
+    {
+        let store = store.clone();
+        let finish = finish_move.clone();
+        window.on_place_session(move |id, anchor, after| {
+            let result = store.borrow_mut().save_group_change(|s| {
+                s.place_session(id.as_str(), "", Some((anchor.as_str(), after)))
+            });
+            finish(result);
+        });
+    }
+    {
+        let store = store.clone();
+        window.on_reorder_session(move |id, dir| {
+            let result = store.borrow_mut().save_group_change(|s| {
+                s.reorder_session(id.as_str(), dir as isize)
+            });
+            finish_move(result);
         });
     }
 
@@ -691,83 +707,6 @@ pub(super) fn wire_session_callbacks(
                 if let Err(err) = s.save() {
                     tracing::warn!("failed to save config: {err:#}");
                 }
-            }
-            sync_sessions_for_window(&weak, &store.borrow(), &sessions_model);
-            registry.broadcast_config_changed();
-            if let Some(w) = weak.upgrade() {
-                let _ = w.get_sessions();
-            }
-        });
-    }
-
-    // Drag-to-reorder a host card among its same-group siblings. The stored
-    // Vec order is the display order (no alphabetical sort), so a swap plus
-    // re-sync is all it takes. Reordering while the list is filtered would map
-    // visible hops onto the wrong stored neighbours, so bail out then — the
-    // Slint side already disables the gesture while searching.
-    //
-    // Per-hop updates mutate the model IN PLACE (set_row_data): a full set_vec
-    // rebuild would recreate the rows and drop the dragging row's pointer grab,
-    // ending the drag after one hop. Saving + broadcasting are deferred to
-    // reorder-session-end (pointer release).
-    let sessions_dirty = Rc::new(std::cell::Cell::new(false));
-    {
-        let weak = window.as_weak();
-        let store = store.clone();
-        let sessions_model = sessions_model.clone();
-        let registry = registry.clone();
-        let sessions_dirty = sessions_dirty.clone();
-        window.on_reorder_session(move |id: SharedString, dir: i32| {
-            if weak
-                .upgrade()
-                .map(|window| !window.get_host_search_query().trim().is_empty())
-                .unwrap_or(false)
-            {
-                return false;
-            }
-            let moved = {
-                let mut s = store.borrow_mut();
-                s.reorder_session(id.as_str(), dir as isize)
-            };
-            if moved {
-                sessions_dirty.set(true);
-                let query = weak
-                    .upgrade()
-                    .map(|w| w.get_host_search_query().to_string())
-                    .unwrap_or_default();
-                let in_place =
-                    refresh_session_rows_in_place(&store.borrow(), &sessions_model, &query);
-                if !in_place {
-                    // The hop changed the row count (e.g. a cross-group hop
-                    // emptied the ungrouped section): the set_vec rebuild
-                    // dropped the dragging row's pointer grab, so the
-                    // release's reorder-end may never arrive — finalise now.
-                    sessions_dirty.set(false);
-                    if let Err(err) = store.borrow_mut().save() {
-                        tracing::warn!("failed to save config: {err:#}");
-                    }
-                    sync_sessions_for_window(&weak, &store.borrow(), &sessions_model);
-                    registry.broadcast_config_changed();
-                    if let Some(w) = weak.upgrade() {
-                        let _ = w.get_sessions();
-                    }
-                }
-            }
-            moved
-        });
-    }
-    {
-        let weak = window.as_weak();
-        let store = store.clone();
-        let sessions_model = sessions_model.clone();
-        let registry = registry.clone();
-        let sessions_dirty = sessions_dirty.clone();
-        window.on_reorder_session_end(move || {
-            if !sessions_dirty.replace(false) {
-                return;
-            }
-            if let Err(err) = store.borrow_mut().save() {
-                tracing::warn!("failed to save config: {err:#}");
             }
             sync_sessions_for_window(&weak, &store.borrow(), &sessions_model);
             registry.broadcast_config_changed();
@@ -823,11 +762,29 @@ pub(super) fn wire_session_callbacks(
 
     // Group create / rename (#41).
     {
+        let store = store.clone();
+        window.on_group_candidates(move || {
+            let choices = store.borrow().sessions().iter().map(|s| {
+                let label = match s.kind {
+                    SessionKind::Serial => format!("{} · {}", s.name, s.serial_port),
+                    SessionKind::Local => s.name.clone(),
+                    _ => format!("{} · {}:{}", s.name, s.host, s.port),
+                };
+                GroupChoice {
+                    id: s.id.clone().into(),
+                    group: s.group.clone().into(),
+                    label: label.into(),
+                    selected: false,
+                }
+            }).collect::<Vec<_>>();
+            ModelRc::from(Rc::new(VecModel::from(choices)))
+        });
+    }
+    {
         let weak = window.as_weak();
         let store = store.clone();
-        let sessions_model = sessions_model.clone();
         let registry = registry.clone();
-        window.on_submit_group(move |orig: SharedString, parent: SharedString, name: SharedString| {
+        window.on_submit_group(move |orig, parent, name, choices| {
             // The dialog edits one folder's own name; the full path is
             // composed here (#590). Create: inside `parent` ("" = top level).
             // Rename: the folder stays under its current parent. A "/" in the
@@ -844,6 +801,7 @@ pub(super) fn wire_session_callbacks(
                 format!("{base}/{leaf}")
             };
             let trimmed = target.as_str();
+            let selected: Vec<_> = choices.iter().filter(|row| row.selected).collect();
             let error = {
                 let s = store.borrow();
                 if leaf.is_empty() {
@@ -859,6 +817,10 @@ pub(super) fn wire_session_callbacks(
                     && s.session_group_exists(trimmed)
                 {
                     Some(t("分组已存在", "Group already exists"))
+                } else if selected.iter().any(|row| {
+                    s.get(row.id.as_str()).is_none_or(|item| item.group != row.group.as_str())
+                }) {
+                    Some(t("会话已变动，请重新打开分组窗口", "Sessions changed. Reopen the group dialog."))
                 } else {
                     None
                 }
@@ -866,29 +828,34 @@ pub(super) fn wire_session_callbacks(
             if let Some(message) = error {
                 return SharedString::from(message);
             }
-            {
-                let mut s = store.borrow_mut();
+            let result = store.borrow_mut().save_group_change(|s| {
                 if orig.is_empty() {
                     s.add_group(trimmed.to_string());
-                    // Open the folders above a new subgroup, so it shows up
-                    // where it was created instead of inside a closed parent.
-                    if !base.is_empty() {
-                        for folder in std::iter::once(base.as_str()).chain(group_ancestors(&base)) {
-                            s.set_session_group_collapsed(folder, false);
+                    for folder in group_ancestors(trimmed) {
+                        s.set_session_group_collapsed(folder, false);
+                    }
+                    for row in &selected {
+                        if !s.place_session(row.id.as_str(), trimmed, None) {
+                            return false;
                         }
                     }
                 } else {
                     s.rename_group(orig.as_str(), trimmed.to_string());
                 }
-                if let Err(err) = s.save() {
-                    tracing::warn!("failed to save config: {err:#}");
+                true
+            });
+            match result {
+                Ok(true) => {}
+                Ok(false) => return t("会话移动失败", "Could not move sessions").into(),
+                Err(err) => {
+                    tracing::warn!("failed to save session group: {err:#}");
+                    return t("分组保存失败，请检查配置文件", "Could not save group. Check the configuration file.").into();
                 }
             }
-            sync_sessions_for_window(&weak, &store.borrow(), &sessions_model);
-            registry.broadcast_config_changed();
             if let Some(w) = weak.upgrade() {
-                let _ = w.get_sessions();
+                w.set_host_search_query(SharedString::new());
             }
+            registry.broadcast_config_changed();
             SharedString::new()
         });
     }

@@ -282,6 +282,12 @@ msgstr "Delete"
 msgid "Duplicate"
 msgstr "Duplicate"
 
+msgid "Add group"
+msgstr "Add group"
+
+msgid "Name, host or group"
+msgstr "Name, host or group"
+
 msgid "New group"
 msgstr "New group"
 
@@ -519,8 +525,8 @@ msgstr "+ New session"
 msgid "No sessions yet"
 msgstr "No sessions yet"
 
-msgid "Use 'New session' (top-right) to add your first server"
-msgstr "Use 'New session' (top-right) to add your first server"
+msgid "Right-click to add a group"
+msgstr "Right-click to add a group"
 
 msgid "Import ~/.ssh/config"
 msgstr "Import ~/.ssh/config"

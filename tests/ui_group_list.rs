@@ -18,11 +18,22 @@ slint::slint! {
     export component GroupsFixture inherits Window {
         width: 300px; height: 560px;
         in property <[SessionInfo]> sessions;
+        pure callback encode(string) -> data-transfer;
+        pure callback decode(data-transfer) -> string;
+        out property <string> moved;
+        out property <int> connects;
+        out property <int> created;
         background: Theme.window-base;
         Welcome {
             width: 100%; height: 100%;
             compact: true;
             sessions: root.sessions;
+            session-drag-data(id) => { return root.encode(id); }
+            session-drag-id(data) => { return root.decode(data); }
+            move-session(id, folder) => { root.moved = id + ":" + folder; }
+            place-session(id, other, after) => { root.moved = id + (after ? ">" : "<") + other; }
+            connect-session(id) => { root.connects += 1; }
+            new-group => { root.created += 1; }
         }
     }
 }
@@ -79,7 +90,8 @@ fn a_collapsed_folder_leaves_no_gap_for_its_subfolders() {
     let ui = GroupsFixture::new().unwrap();
     ui.show().unwrap();
     window.set_size(slint::PhysicalSize::new(W, H));
-    let show = |rows: Vec<SessionInfo>| ui.set_sessions(Rc::new(slint::VecModel::from(rows)).into());
+    let show =
+        |rows: Vec<SessionInfo>| ui.set_sessions(Rc::new(slint::VecModel::from(rows)).into());
 
     show(vec![folder("C", true, false), folder("D", true, false)]);
     let flat = frame(&window, "flat.png");
@@ -98,16 +110,125 @@ fn a_collapsed_folder_leaves_no_gap_for_its_subfolders() {
     show(rows);
     let nested = frame(&window, "nested.png");
     assert!(
-        flat.iter().zip(&nested).all(|(a, b)| (a.r, a.g, a.b) == (b.r, b.g, b.b)),
+        flat.iter()
+            .zip(&nested)
+            .all(|(a, b)| (a.r, a.g, a.b) == (b.r, b.g, b.b)),
         "hidden subfolders must not push D down"
     );
 
-    // Eye-check of the folder menu.
-    let position = LogicalPosition::new(120., 150.);
-    window.dispatch_event(WindowEvent::PointerMoved { position });
-    window.dispatch_event(WindowEvent::PointerPressed {
-        position,
-        button: PointerEventButton::Right,
+    ui.hide().unwrap();
+}
+
+#[test]
+fn sidebar_create_and_drop_use_real_pointer_gestures() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Backend(window.clone()))).unwrap();
+    let ui = GroupsFixture::new().unwrap();
+    ui.on_encode(|id| {
+        let mut data = slint::DataTransfer::default();
+        if !id.is_empty() {
+            data.set_user_data(Rc::new(id));
+        }
+        data
     });
+    ui.on_decode(|data| {
+        data.user_data()
+            .and_then(|v| v.downcast_ref::<slint::SharedString>().cloned())
+            .unwrap_or_default()
+    });
+    ui.show().unwrap();
+    window.set_size(slint::PhysicalSize::new(W, H));
+    let mut host = folder("C", false, false);
+    host.id = "s".into();
+    host.name = "web".into();
+    let mut other = folder("E", false, false);
+    other.id = "t".into();
+    other.name = "db".into();
+    let mut built_in = folder("system", true, false);
+    built_in.builtin = true;
+    ui.set_sessions(
+        Rc::new(slint::VecModel::from(vec![
+            host,
+            folder("C/D", true, false),
+            other,
+            built_in,
+        ]))
+        .into(),
+    );
+    frame(&window, "hosts.png");
+    let left = PointerEventButton::Left;
+    let right = PointerEventButton::Right;
+    let click = |x, y, button| {
+        let position = LogicalPosition::new(x, y);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+    };
+    let drag = |y, name| {
+        let position = LogicalPosition::new(100., 199.);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position,
+            button: left,
+        });
+        window.dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(100., 212.),
+        });
+        let position = LogicalPosition::new(100., y);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        frame(&window, name);
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position,
+            button: left,
+        });
+    };
+    drag(432., "cancel.png");
+    assert_eq!(ui.get_moved(), "");
+    drag(346., "system.png");
+    assert_eq!(ui.get_moved(), "", "built-in folders reject saved sessions");
+    drag(239., "drop.png");
+    assert_eq!(ui.get_moved(), "s:C/D");
+    drag(318., "after.png");
+    assert_eq!(ui.get_moved(), "s>t");
+    assert_eq!(ui.get_connects(), 0);
+    click(100., 199., left);
+    assert_eq!(ui.get_connects(), 1);
+    click(60., 395., right);
+    frame(&window, "blank-menu.png");
+    click(110., 412., left);
+    assert_eq!(ui.get_created(), 1);
+    click(220., 77., left);
+    assert_eq!(
+        ui.get_created(),
+        2,
+        "group creation is also available without a menu"
+    );
+
+    // A built-in header has no rename/delete actions, but can start a new group.
+    click(60., 346., right);
+    frame(&window, "system-menu.png");
+    click(110., 364., left);
+    assert_eq!(ui.get_created(), 3);
+
+    click(120., 150., right);
     frame(&window, "menu.png");
+    click(180., 385., left);
+    assert_eq!(ui.get_created(), 4);
+    assert_eq!(ui.get_connects(), 1);
+
+    click(60., 199., right);
+    frame(&window, "session-menu.png");
+    assert_eq!(ui.get_connects(), 1, "a right-click must not connect");
+    click(34., 490., left);
+
+    ui.set_sessions(Default::default());
+    frame(&window, "empty.png");
+    click(60., 395., right);
+    frame(&window, "empty-menu.png");
+    click(110., 412., left);
+    assert_eq!(
+        ui.get_created(),
+        5,
+        "the first group needs no existing hosts"
+    );
 }

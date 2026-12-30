@@ -113,6 +113,20 @@ component LabelColorPicker inherits HorizontalLayout {
     }
 }
 
+component AddGroupItem inherits Rectangle {
+    callback clicked();
+    height: 28px;
+    border-radius: Theme.radius-sm;
+    background: button.has-hover ? Theme.bg-hover : transparent;
+    button := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 10px;
+        spacing: 8px;
+        Text { text: "\u{E2CC}"; font-family: "Material Icons"; color: Theme.accent; font-size: Theme.fs-sm; vertical-alignment: center; }
+        Text { text: @tr("Add group"); color: Theme.text-primary; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; }
+    }
+}
+
 // --- SessionRow ------------------------------------------------------------
 component SessionRow inherits Rectangle {
     in property <SessionInfo> session;
@@ -123,117 +137,35 @@ component SessionRow inherits Rectangle {
     callback move-to-group(string);
     callback set-color(string);
     callback remove();
-    // Drag-to-reorder: direction -1 = up, 1 = down. Emitted once per row-hop.
-    callback reorder(int) -> bool;
-    // Drag lifecycle, owned by the Welcome list: start publishes the dragged
-    // id, end persists the order. The card never follows the pointer — hops
-    // swap rows instantly, so overlapping neighbours / group headers cannot
-    // happen at all.
-    callback drag-start();
-    callback drag-end();
-    // Full session list — group-header is non-empty once per group, so the
-    // "move to group" submenu can iterate it to list each group exactly once.
+    callback new-group();
+    callback reorder(int);
     in property <[SessionInfo]> all-sessions;
-    // Drag is only allowed outside search (visible indices would not match
-    // stored order) and never on built-in system rows.
-    in property <bool> reorder-enabled: false;
-    // Shared list-level drag state (see Welcome): which session is being
-    // dragged. The lifted card follows the dragged session's DATA, not the
-    // component holding the pointer grab — rows swap contents under the grab
-    // on every hop.
-    in property <bool> drag-target: false;
-    // List-level drag state, mirrored here so a press can detect a stale
-    // drag (the grab was lost when a hop changed the row count and rebuilt
-    // the model) and clear it instead of leaving the card lifted.
-    in property <bool> list-dragging: false;
+    in property <bool> reorder-enabled;
+    in property <data-transfer> drag-data;
+    pure callback drag-id(data-transfer) -> string;
+    callback place-session(string, bool);
     property <bool> system-row: root.session.builtin;
     // Label colour for the icon (#561): the session's own, else its folder's.
     property <bool> tinted: root.session.has-color || root.session.group-has-color;
     property <color> tint: root.session.has-color ? root.session.color : root.session.group-color;
-    // Local gesture state: this instance received the press and drives the
-    // drag (it keeps the pointer grab across in-place model updates).
-    property <bool> pressing: false;
-    property <bool> grab-dragging: false;
-    property <length> grab-y;
-
     height: root.compact ? 44px : 36px;
-
-    // Remember where the right-click landed so the popup can appear there.
     property <length> ctx-x;
     property <length> ctx-y;
 
-    touch := TouchArea {
-        mouse-cursor: root.grab-dragging ? move : pointer;
-        // Connect is handled in pointer-event below so a finished drag never
-        // counts as a click.
-        pointer-event(e) => {
-            // Built-in PowerShell/CMD/WSL rows have no edit/move/delete actions.
-            // All menu items are conditional on !system-row, so opening the
-            // popup for them only produces an empty rectangle (#336).
-            if (!root.system-row && e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
-                ctx-x = self.mouse-x;
-                ctx-y = self.mouse-y;
-                ctx-menu.show();
-            } else if (e.button == PointerEventButton.left) {
-                if (e.kind == PointerEventKind.down) {
-                    // A press while the list still thinks a drag is running
-                    // means that drag's pointer grab was destroyed by a
-                    // row-count-changing hop; end it before starting fresh.
-                    if (root.list-dragging) {
-                        root.drag-end();
-                    }
-                    root.pressing = true;
-                    // Reset any stale drag (e.g. released outside the row).
-                    root.grab-dragging = false;
-                    root.grab-y = self.mouse-y;
-                } else if (e.kind == PointerEventKind.up) {
-                    // `pressing` proves this instance received the down: the
-                    // row under a released pointer must not treat it as a
-                    // click when the grab landed elsewhere after hops.
-                    if (root.pressing && !root.grab-dragging) {
-                        root.connect();
-                    }
-                    if (root.grab-dragging) {
-                        root.drag-end();
-                    }
-                    root.pressing = false;
-                    root.grab-dragging = false;
-                } else if (e.kind == PointerEventKind.cancel) {
-                    // System-cancelled grab (e.g. compositor takeover): treat
-                    // as a release but never as a connect click.
-                    if (root.grab-dragging) {
-                        root.drag-end();
-                    }
-                    root.pressing = false;
-                    root.grab-dragging = false;
-                }
-            }
-        }
-        moved => {
-            if (!root.pressing) { return; }
-            if (!root.grab-dragging) {
-                // A few pixels of vertical drift start a reorder drag; below
-                // that the press still resolves to a connect click.
-                if (root.reorder-enabled && abs(touch.mouse-y - root.grab-y) > 5px) {
-                    root.grab-dragging = true;
-                    root.grab-y = touch.mouse-y;
-                    root.drag-start();
-                }
-            } else {
-                // Swap at the neighbour's midpoint, then shift the anchor by a
-                // full slot (row + 2px spacing) — NOT back to the cursor — so
-                // overshoot carries over and the drag stays glued to the
-                // pointer across consecutive hops. Only advance the anchor
-                // when the swap happened: at list boundaries reorder fails,
-                // and advancing anyway would drift the anchor out of sync.
-                if (touch.mouse-y - root.grab-y > (root.height + 2px) / 2) {
-                    if (root.reorder(1)) {
-                        root.grab-y = root.grab-y + root.height + 2px;
-                    }
-                } else if (root.grab-y - touch.mouse-y > (root.height + 2px) / 2) {
-                    if (root.reorder(-1)) {
-                        root.grab-y = root.grab-y - root.height - 2px;
-                    }
+    // Keep the model stable until release. The drag grab cancels the child
+    // click, including when the pointer is released outside the list.
+    source := DragArea {
+        enabled: !root.system-row;
+        allow-move: true;
+        data: root.drag-data;
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.connect(); }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                    root.ctx-x = self.mouse-x;
+                    root.ctx-y = self.mouse-y;
+                    ctx-menu.show();
                 }
             }
         }
@@ -243,8 +175,7 @@ component SessionRow inherits Rectangle {
     ctx-menu := PopupWindow {
         x: ctx-x;
         y: ctx-y;
-        width: 172px;
-        // Height follows the content so a variable number of "move to" rows fit.
+        width: root.system-row ? 156px : 204px;
         height: menu-vl.preferred-height;
 
         Rectangle {
@@ -326,6 +257,13 @@ component SessionRow inherits Rectangle {
 
                 if !root.system-row : Rectangle { height: 1px; background: Theme.border-subtle; }
 
+                AddGroupItem { clicked => { root.new-group(); } }
+                if root.reorder-enabled : HorizontalLayout {
+                    spacing: 4px;
+                    GhostButton { min-width: 0px; text: @tr("Move up"); clicked => { root.reorder(-1); } }
+                    GhostButton { min-width: 0px; text: @tr("Move down"); clicked => { root.reorder(1); } }
+                }
+
                 // "Move to" hint — labels the group list below so the user knows
                 // these entries move the session into that folder.
                 if !root.system-row : HorizontalLayout {
@@ -339,40 +277,63 @@ component SessionRow inherits Rectangle {
                 // Move to another group (#41). group-header is non-empty once
                 // per group (incl. empty folders), so iterating the full list
                 // yields each group once; the current group is skipped.
-                for s[i] in root.all-sessions : Rectangle {
-                    visible: !root.system-row && s.group-header != ""
-                        && !s.builtin && s.group-header != root.session.group;
-                    height: self.visible ? 28px : 0px;
-                    border-radius: Theme.radius-sm;
-                    background: mv-ta.has-hover ? Theme.bg-hover : transparent;
-                    mv-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.move-to-group(s.group-header); }
-                    }
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        spacing: 8px;
-                        Text { text: "\u{E2C7}"; font-family: "Material Icons"; color: Theme.text-secondary; font-size: Theme.fs-sm; vertical-alignment: center; }
-                        Text { text: s.group-header; color: Theme.text-primary; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                if !root.system-row : ScrollView {
+                    height: min(140px, targets.preferred-height);
+                    content-width: self.visible-width;
+                    content-height: targets.preferred-height;
+                    targets := VerticalLayout {
+                        spacing: 0px;
+                        alignment: start;
+                        for s[i] in root.all-sessions : Rectangle {
+                            visible: s.group-header != ""
+                                && !s.builtin && s.group-header != root.session.group;
+                            height: self.visible ? 28px : 0px;
+                            border-radius: Theme.radius-sm;
+                            background: mv-ta.has-hover ? Theme.bg-hover : transparent;
+                            mv-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.move-to-group(s.group-header); }
+                            }
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                spacing: 8px;
+                                Text { text: "\u{E2C7}"; font-family: "Material Icons"; color: Theme.text-secondary; font-size: Theme.fs-sm; vertical-alignment: center; }
+                                Text { text: s.group-header; color: Theme.text-primary; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    // Row content — wrapped in a card so the dragged row can lift (shadow +
-    // highlight) while the grabbing TouchArea keeps its grab. The card stays
-    // in its slot: row swaps alone convey the reorder.
+    // Dropping on a card inserts before or after it. Filtered lists still
+    // accept explicit folder drops, but don't offer ambiguous row sorting.
+    property <bool> insert-after;
+    row-drop := DropArea {
+        enabled: root.reorder-enabled;
+        can-drop(event) => {
+            root.insert-after = event.position.y >= root.height / 2;
+            return root.drag-id(event.data) != "" && root.drag-id(event.data) != root.session.id
+                ? DragAction.move : DragAction.none;
+        }
+        dropped(event) => {
+            root.place-session(root.drag-id(event.data), event.position.y >= root.height / 2);
+            return DragAction.move;
+        }
+    }
     card := Rectangle {
         width: parent.width;
         height: parent.height;
         border-radius: Theme.radius-sm;
-        background: root.drag-target ? Theme.bg-elevated
+        background: source.dragging ? Theme.accent.with-alpha(0.16)
             : (touch.has-hover ? Theme.bg-hover : transparent);
-        drop-shadow-blur: root.drag-target ? 14px : 0px;
-        drop-shadow-color: root.drag-target ? #00000060 : transparent;
+        if row-drop.has-drag : Rectangle {
+            y: root.insert-after ? parent.height - 2px : 0px;
+            height: 2px;
+            background: Theme.accent;
+        }
         animate background { duration: 120ms; }
-        animate drop-shadow-blur { duration: 120ms; }
 
         // A session's own colour also marks the row's leading edge (#561),
         // so it reads at a glance even where the icon is small.
@@ -480,34 +441,16 @@ export component Welcome inherits Rectangle {
     in property <string> import-hint;        // result text after an import
     in-out property <string> search-query;
     callback new-session();
+    callback new-session-in-group(string);
     callback import-ssh-config();
     callback connect-session(string);
     callback edit-session(string);
     callback duplicate-session(string);
     callback move-session(string /* id */, string /* group */);
-    // Drag-to-reorder a host card among its same-group siblings (dir: -1/1).
-    // Returns true when the card actually moved.
-    callback reorder-session(string /* id */, int /* dir */) -> bool;
-    // Drag finished (pointer released) → persist the new order.
-    callback reorder-end();
-    // Bumped by Rust whenever the sessions model is rebuilt wholesale; that
-    // destroys the dragging row's pointer grab, so end the drag cleanly
-    // instead of leaving the lifted card stuck (its grab is already gone —
-    // no release event will ever arrive).
-    in property <int> sessions-revision: 0;
-    changed sessions-revision => {
-        if (root.list-dragging) {
-            root.list-dragging = false;
-            root.drag-id = "";
-            root.reorder-end();
-        }
-    }
-    // List-level drag-to-reorder state: which session is being dragged.
-    // Kept at list level because hops swap row data under the pointer grab —
-    // the lifted card must follow the dragged session's data, not the
-    // component that owns the grab.
-    property <string> drag-id;
-    property <bool> list-dragging: false;
+    callback reorder-session(string, int);
+    pure callback session-drag-data(string) -> data-transfer;
+    pure callback session-drag-id(data-transfer) -> string;
+    callback place-session(string /* source */, string /* anchor */, bool /* after */);
     callback toggle-group(string /* group */);
     callback new-group();
     callback edit-group(string /* path */, string /* own name */);
@@ -542,6 +485,37 @@ export component Welcome inherits Rectangle {
     // Docked as a sidebar it is a floating card inside a transparent dock
     // panel, like the resource panel (#560); as a tab it fills its pane.
     background: root.compact ? transparent : Theme.bg-root;
+
+    property <length> menu-x;
+    property <length> menu-y;
+    function show-group-menu(ax: length, ay: length) {
+        root.menu-x = ax - root.absolute-position.x;
+        root.menu-y = ay - root.absolute-position.y;
+        blank-menu.show();
+    }
+    blank-menu := PopupWindow {
+        x: root.menu-x;
+        y: root.menu-y;
+        width: 156px;
+        height: 36px;
+        Rectangle {
+            background: Theme.menu-bg;
+            border-radius: Theme.radius-sm;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            VerticalLayout {
+                padding: 4px;
+                AddGroupItem { clicked => { root.new-group(); } }
+            }
+        }
+    }
+    TouchArea {
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                root.show-group-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
 
     // The regular welcome page is itself a tab. When Ctrl+Tab wraps from the
     // last terminal to this page, keep the shortcut chain alive so the next
@@ -639,6 +613,9 @@ export component Welcome inherits Rectangle {
                             }
                         }
                         pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                root.show-group-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                            }
                             if (ev.kind == PointerEventKind.up) { root.dock-drag-end(); }
                             // Grab taken away (popup, deactivation): end the gesture
                             // anyway so no dock preview is stranded.
@@ -670,6 +647,12 @@ export component Welcome inherits Rectangle {
                             color: Theme.text-muted;
                             font-size: Theme.fs-sm;
                             vertical-alignment: center;
+                            overflow: elide;
+                            min-width: 0px;
+                        }
+                        if !root.compact : GhostButton {
+                            text: @tr("New group");
+                            clicked => { root.new-group(); }
                         }
                         if !root.compact : PrimaryButton {
                             text: @tr("+ New session");
@@ -677,12 +660,22 @@ export component Welcome inherits Rectangle {
                         }
                     }
                 }
-                if root.compact : PrimaryButton {
-                    text: @tr("+ New session");
-                    clicked => { root.new-session(); }
+                if root.compact : HorizontalLayout {
+                    spacing: 6px;
+                    PrimaryButton {
+                        horizontal-stretch: 1;
+                        text: @tr("+ New session");
+                        clicked => { root.new-session(); }
+                    }
+                    GhostButton {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        text: @tr("New group");
+                        clicked => { root.new-group(); }
+                    }
                 }
 
-                // Filter saved and built-in sessions by display name or host.
+                // Search by display name, host or folder path.
                 Rectangle {
                     height: 32px;
                     border-radius: Theme.radius-sm;
@@ -721,7 +714,8 @@ export component Welcome inherits Rectangle {
                             if root.search-query == "" : Text {
                                 width: parent.width;
                                 height: parent.height;
-                                text: @tr("Search by name or host...");
+                                text: @tr("Name, host or group");
+                                overflow: elide;
                                 color: Theme.text-muted;
                                 font-size: Theme.fs-sm;
                                 horizontal-alignment: left;
@@ -805,7 +799,8 @@ export component Welcome inherits Rectangle {
                             horizontal-alignment: center;
                         }
                         if root.search-query == "" : Text {
-                            text: @tr("Use 'New session' (top-right) to add your first server");
+                            text: @tr("Right-click to add a group");
+                            wrap: word-wrap;
                             color: Theme.text-muted;
                             font-size: Theme.fs-sm;
                             horizontal-alignment: center;
@@ -817,6 +812,16 @@ export component Welcome inherits Rectangle {
                     vertical-stretch: 1;
                     content-width: self.visible-width;
                     content-height: max(self.visible-height, sess-list.preferred-height);
+                    // Fill the unused viewport too, including a list with only built-ins.
+                    TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                                root.show-group-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                            }
+                        }
+                    }
                     sess-list := VerticalLayout {
                     spacing: 0px;
                     for session[i] in sessions : VerticalLayout {
@@ -863,7 +868,10 @@ export component Welcome inherits Rectangle {
                                 y: parent.gap;
                                 height: parent.height - parent.gap;
                                 border-radius: Theme.radius-sm;
-                                background: grp-ta.has-hover ? Theme.bg-hover
+                                border-width: folder-drop.has-drag ? 1px : 0px;
+                                border-color: Theme.accent;
+                                background: folder-drop.has-drag ? Theme.accent.with-alpha(0.22)
+                                    : grp-ta.has-hover ? Theme.bg-hover
                                     : session.group-has-color ? session.group-color.with-alpha(0.12)
                                     // Text-derived wash: same weight on light and dark skins.
                                     : Theme.text-primary.with-alpha(0.07);
@@ -929,6 +937,16 @@ export component Welcome inherits Rectangle {
                                     }
                                 }
                             }
+                            folder-drop := DropArea {
+                                enabled: !session.builtin;
+                                can-drop(event) => {
+                                    root.session-drag-id(event.data) != "" ? DragAction.move : DragAction.none
+                                }
+                                dropped(event) => {
+                                    root.move-session(root.session-drag-id(event.data), session.group);
+                                    return DragAction.move;
+                                }
+                            }
                             grp-ta := TouchArea {
                                 mouse-cursor: pointer;
                                 // Left-click toggles collapse (any group, incl.
@@ -939,7 +957,9 @@ export component Welcome inherits Rectangle {
                                     }
                                 }
                                 pointer-event(e) => {
-                                    if (!session.builtin && e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                                    if (session.builtin && e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                                        root.show-group-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                    } else if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
                                         gmx = self.mouse-x;
                                         gmy = self.mouse-y;
                                         grp-menu.show();
@@ -963,8 +983,22 @@ export component Welcome inherits Rectangle {
                                     grp-menu-vl := VerticalLayout {
                                         padding: 4px;
                                         spacing: 1px;
-                                        // Edit (rename) group
                                         Rectangle {
+                                            height: 28px;
+                                            border-radius: Theme.radius-sm;
+                                            background: add-host.has-hover ? Theme.bg-hover : transparent;
+                                            add-host := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.new-session-in-group(session.group == "default" ? "" : session.group); }
+                                            }
+                                            HorizontalLayout {
+                                                padding-left: 10px; spacing: 8px;
+                                                Text { text: "\u{E145}"; font-family: "Material Icons"; color: Theme.text-secondary; font-size: Theme.fs-sm; vertical-alignment: center; }
+                                                Text { text: @tr("New session"); color: Theme.text-primary; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; }
+                                            }
+                                        }
+                                        // The implicit ungrouped bucket has no editable path.
+                                        if session.group != "default" : Rectangle {
                                             height: 28px;
                                             border-radius: Theme.radius-sm;
                                             background: eg-ta.has-hover ? Theme.bg-hover : transparent;
@@ -1038,18 +1072,7 @@ export component Welcome inherits Rectangle {
                                                 Text { text: @tr("New subgroup"); color: Theme.text-primary; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; }
                                             }
                                         }
-                                        // New group
-                                        Rectangle {
-                                            height: 28px;
-                                            border-radius: Theme.radius-sm;
-                                            background: ng-ta.has-hover ? Theme.bg-hover : transparent;
-                                            ng-ta := TouchArea { mouse-cursor: pointer; clicked => { root.new-group(); } }
-                                            HorizontalLayout {
-                                                padding-left: 10px; spacing: 8px;
-                                                Text { text: "\u{E2CC}"; font-family: "Material Icons"; color: Theme.text-secondary; font-size: Theme.fs-sm; vertical-alignment: center; }
-                                                Text { text: @tr("New group"); color: Theme.text-primary; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; }
-                                            }
-                                        }
+                                        AddGroupItem { clicked => { root.new-group(); } }
                                     }
                                 }
                             }
@@ -1077,25 +1100,17 @@ export component Welcome inherits Rectangle {
                                 session: session;
                                 compact: root.compact;
                                 all-sessions: root.sessions;
-                                // Drag-reorder is meaningless while the list is a
-                                // filtered subset, and system rows can't move.
-                                // (Whitespace-only queries never reach here: the
-                                // search handler normalizes them to "".)
                                 reorder-enabled: root.search-query == "" && !session.builtin;
-                                drag-target: root.list-dragging && root.drag-id == session.id;
-                                list-dragging: root.list-dragging;
+                                drag-data: session.builtin ? root.session-drag-data("") : root.session-drag-data(session.id);
+                                drag-id(data) => { return root.session-drag-id(data); }
+                                new-group => { root.new-group(); }
+                                place-session(id, after) => { root.place-session(id, session.id, after); }
                                 connect => { root.connect-session(session.id); }
                                 edit => { root.edit-session(session.id); }
                                 duplicate => { root.duplicate-session(session.id); }
                                 move-to-group(g) => { root.move-session(session.id, g); }
                                 set-color(c) => { root.set-session-color(session.id, c); }
-                                reorder(dir) => { return root.reorder-session(root.drag-id, dir); }
-                                drag-start => { root.drag-id = session.id; root.list-dragging = true; }
-                                drag-end => {
-                                    root.list-dragging = false;
-                                    root.drag-id = "";
-                                    root.reorder-end();
-                                }
+                                reorder(dir) => { root.reorder-session(session.id, dir); }
                                 remove => { root.remove-session(session.id); }
                             }
                         }

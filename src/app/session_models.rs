@@ -179,6 +179,7 @@ fn session_matches_normalized_query(session: &Session, query: &str) -> bool {
     query.is_empty()
         || session.name.to_lowercase().contains(query)
         || session.host.to_lowercase().contains(query)
+        || session.group.to_lowercase().contains(query)
 }
 
 #[cfg(test)]
@@ -227,6 +228,7 @@ fn build_session_rows(
                     && matches(session)
             })
             .map(|session| session.group.clone())
+            .chain(explicit_groups.iter().filter(|g| g.to_lowercase().contains(&query)).cloned())
             .collect();
         named_display_groups(&matched, &[], group_order)
     } else {
@@ -451,27 +453,20 @@ pub(super) fn sync_sessions_to_model_with_filter(
     model.set_vec(styled_session_rows(store, query));
 }
 
-/// Same rows as `sync_sessions_to_model_with_filter`, but when the row count
-/// is unchanged the rows are written with `set_row_data` instead of `set_vec`:
-/// the `for` loop keeps its elements (and a drag's pointer grab) alive. Used
-/// for per-hop updates during drag-to-reorder. Returns false when the row
-/// count changed and a full `set_vec` rebuild was required — that recreates
-/// the rows and drops the dragging row's pointer grab.
+/// Keep existing row components and scroll position when the list size is stable.
 pub(super) fn refresh_session_rows_in_place(
     store: &ConfigStore,
     model: &VecModel<SessionInfo>,
     query: &str,
-) -> bool {
+) {
     use slint::Model as _;
     let rows = styled_session_rows(store, query);
     if rows.len() == model.row_count() {
         for (i, row) in rows.into_iter().enumerate() {
             model.set_row_data(i, row);
         }
-        true
     } else {
         model.set_vec(rows);
-        false
     }
 }
 
@@ -1044,6 +1039,17 @@ mod search_tests {
         assert!(session_matches_query(&value, "  prod  "));
         assert!(session_matches_query(&value, "example.com"));
         assert!(!session_matches_query(&value, "staging"));
+    }
+
+    #[test]
+    fn group_search_reveals_nested_members_and_empty_drop_targets() {
+        let saved = vec![session("1", "db", "example", "Prod/数据库")];
+        let groups = vec!["Prod/空组".to_string(), "Dev".to_string()];
+        let rows = build_session_rows(&saved, &groups, &[], None, &[], "PROD");
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| !r.hidden && !r.collapsed));
+        assert!(rows.iter().any(|r| r.id == "1"));
+        assert!(rows.iter().any(|r| r.group == "Prod/空组" && r.id.is_empty()));
     }
 
     #[test]

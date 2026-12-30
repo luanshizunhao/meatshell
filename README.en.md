@@ -105,6 +105,8 @@ open /Applications/meatshell.app
 - [x] Color emoji, including skin tones, flags, and ZWJ sequences
 - [x] Tabs (welcome page + multiple sessions)
 - [x] Session management: create / edit / delete / groups, local JSON, export / import (including FinalShell connection files)
+  - Right-click an empty area in the Quick Connect sidebar and choose **Add group**. Select existing sessions to move into the new group, or leave the group empty. Enter a path such as `Production/Database` to create nested groups.
+  - Drag a saved session onto a highlighted group header, including an empty or collapsed group. Drop on the upper or lower half of another session to place it before or after that session. Release over empty space to cancel.
   - Config location: `%APPDATA%/meatshell/sessions.json` (Windows)
     / `~/.config/meatshell/sessions.json` (Linux)
     / `~/Library/Application Support/meatshell/sessions.json` (macOS)

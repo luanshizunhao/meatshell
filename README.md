@@ -99,6 +99,8 @@ open /Applications/meatshell.app
 - [x] 彩色 emoji（支持肤色、旗帜及 ZWJ 组合序列）
 - [x] 多标签页（欢迎页 + 多个会话）
 - [x] 会话管理：新建 / 编辑 / 删除 / 分组，本地 JSON 持久化，导出 / 导入（兼容 FinalShell 连接文件）
+  - 在左侧快速连接栏的空白处右键选择“添加分组”。输入分组名，可勾选多条已有连接一起移入，也可直接创建空组。用 `生产/数据库` 这样的路径可一次创建多级分组。
+  - 将连接拖到分组标题上，看到高亮后松开即可移入。空组和折叠组也可接收连接。拖到另一条连接的上半部或下半部可调整顺序，拖到空白处松开可取消。
   - 配置位置：`%APPDATA%/meatshell/sessions.json`（Windows）
     / `~/.config/meatshell/sessions.json`（Linux）
     / `~/Library/Application Support/meatshell/sessions.json`（macOS）

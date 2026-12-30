@@ -427,6 +427,79 @@ fn detached_windows_share_cancel_keys_and_editor_guards_unsaved_changes() {
     .unwrap();
 }
 
+fn wire_saved_sessions(ui: &AppWindow, store: &Rc<RefCell<ConfigStore>>) {
+    wire_session_callbacks(
+        ui,
+        99,
+        store.clone(),
+        Rc::new(WindowRegistry::default()),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Rc::new(RefCell::new(crate::layout::Layout::new(vec![], "".into()))),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Arc::new(Runtime::new().unwrap()),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Rc::new(EditorWindow::new().unwrap()),
+        Default::default(),
+    );
+}
+
+#[test]
+fn group_dialog_moves_only_checked_sessions_and_rejects_stale_choices() {
+    std::thread::spawn(|| {
+        let (ui, _window, _) = host();
+        let path = std::env::temp_dir().join(format!("ms-group-{}.json", uuid::Uuid::new_v4()));
+        let sessions = ["web", "db", "cache"].map(|name| Session {
+            name: name.into(),
+            id: name.into(),
+            ..Session::new_empty()
+        });
+        let fixture = crate::config::fixture_store(path.clone(), sessions.to_vec());
+        let store = Rc::new(RefCell::new(fixture));
+        wire_saved_sessions(&ui, &store);
+        let choices = ui.invoke_group_candidates();
+        for index in [0, 2] {
+            let mut row = choices.row_data(index).unwrap();
+            row.selected = true;
+            choices.set_row_data(index, row);
+        }
+        let create = |name: &str| {
+            ui.invoke_submit_group("".into(), "".into(), name.into(), choices.clone())
+        };
+        assert!(!create("system").is_empty());
+        assert!(create(" Prod / East ").is_empty());
+        assert_eq!(store.borrow().get("web").unwrap().group, "Prod/East");
+        assert_eq!(store.borrow().get("cache").unwrap().group, "Prod/East");
+        assert_eq!(store.borrow().get("db").unwrap().group, "");
+        assert!(!create("Other").is_empty());
+        assert!(!store.borrow().session_group_exists("Other"));
+        let payload = ui.invoke_session_drag_data("db".into());
+        assert_eq!(ui.invoke_session_drag_id(payload), "db");
+        let external = slint::DataTransfer::from(SharedString::from("db"));
+        assert!(ui.invoke_session_drag_id(external).is_empty());
+        ui.invoke_move_session("db".into(), "Prod/East".into());
+        assert_eq!(store.borrow().get("db").unwrap().group, "Prod/East");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(path.with_extension("json.lock")).unwrap();
+    })
+    .join()
+    .unwrap();
+}
+
 // Coordinates below are measured with the Windows UI font in a fixed-size fixture.
 #[cfg(windows)]
 #[test]
@@ -454,34 +527,7 @@ fn saved_secret_reveal_flows_through_the_real_app_window() {
         inner.jump_session_id = "a".into();
         store.borrow_mut().cache.sessions.extend([outer, inner]);
         store.borrow_mut().cache.sessions[0].jump_session_id = "b".into();
-        wire_session_callbacks(
-            &ui,
-            99,
-            store.clone(),
-            Rc::new(WindowRegistry::default()),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Rc::new(RefCell::new(crate::layout::Layout::new(vec![], "".into()))),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Arc::new(Runtime::new().unwrap()),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Rc::new(EditorWindow::new().unwrap()),
-            Default::default(),
-        );
+        wire_saved_sessions(&ui, &store);
         ui.invoke_edit_session(saved.id.clone().into());
         let render = || {
             slint::platform::update_timers_and_animations();

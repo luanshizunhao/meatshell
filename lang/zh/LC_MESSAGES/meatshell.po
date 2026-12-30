@@ -282,6 +282,12 @@ msgstr "删除"
 msgid "Duplicate"
 msgstr "复制副本"
 
+msgid "Add group"
+msgstr "添加分组"
+
+msgid "Name, host or group"
+msgstr "名称、主机或分组"
+
 msgid "New group"
 msgstr "新建分组"
 
@@ -519,8 +525,8 @@ msgstr "+ 新建会话"
 msgid "No sessions yet"
 msgstr "尚无会话"
 
-msgid "Use 'New session' (top-right) to add your first server"
-msgstr "点击右上角 “新建会话” 添加你的第一台服务器"
+msgid "Right-click to add a group"
+msgstr "右键单击可添加分组"
 
 msgid "Import ~/.ssh/config"
 msgstr "导入 ~/.ssh/config"
